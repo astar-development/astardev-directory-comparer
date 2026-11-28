@@ -21,6 +21,8 @@ ctest --test-dir build --output-on-failure
 ## Behavior
 
 - Compares files recursively by relative path, including hidden files.
+- Runs comparisons in the background and only creates visible preview rows, keeping large folders responsive.
+- Shows an indeterminate progress bar while comparing and allows an in-progress comparison to be canceled.
 - Does not follow or process symbolic links.
 - Moves source-only files into the destination.
 - Moves the source copy of identical files to KDE Trash through KIO.

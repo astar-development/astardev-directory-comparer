@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets Concurrent)
 find_package(KF6KIO REQUIRED)
 
 qt_standard_project_setup()
@@ -21,6 +21,7 @@ qt_add_executable(directory-comparer
 target_link_libraries(directory-comparer
     PRIVATE
         Qt6::Widgets
+        Qt6::Concurrent
         KF6::KIOCore
         KF6::KIOWidgets
 )

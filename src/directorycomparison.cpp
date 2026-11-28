@@ -2,10 +2,13 @@
 
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QSet>
 #include <QStringList>
+
+#include <algorithm>
 
 namespace
 {
@@ -16,22 +19,45 @@ struct DirectoryContents {
     QSet<QString> symbolicLinks;
 };
 
-bool scanDirectory(const QString &root, const QString &relativeDirectory, DirectoryContents &contents, QString &error)
+bool cancellationWasRequested(const std::atomic_bool *cancellationRequested)
 {
+    return cancellationRequested
+        && cancellationRequested->load(std::memory_order_relaxed);
+}
+
+bool scanDirectory(
+    const QString &root,
+    const QString &relativeDirectory,
+    DirectoryContents &contents,
+    const std::atomic_bool *cancellationRequested,
+    bool &cancelled,
+    QString &error)
+{
+    if (cancellationWasRequested(cancellationRequested)) {
+        cancelled = true;
+        return false;
+    }
+
     const QString absoluteDirectory = relativeDirectory.isEmpty()
         ? root
         : QDir(root).filePath(relativeDirectory);
-    const QDir directory(absoluteDirectory);
-    const QFileInfoList entries = directory.entryInfoList(
-        QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System,
-        QDir::Name);
 
     if (!QFileInfo(absoluteDirectory).isReadable()) {
         error = QStringLiteral("Cannot read directory: %1").arg(absoluteDirectory);
         return false;
     }
 
-    for (const QFileInfo &entry : entries) {
+    QDirIterator entries(
+        absoluteDirectory,
+        QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System);
+    while (entries.hasNext()) {
+        if (cancellationWasRequested(cancellationRequested)) {
+            cancelled = true;
+            return false;
+        }
+
+        entries.next();
+        const QFileInfo entry = entries.fileInfo();
         const QString relativePath = relativeDirectory.isEmpty()
             ? entry.fileName()
             : relativeDirectory + QLatin1Char('/') + entry.fileName();
@@ -43,7 +69,13 @@ bool scanDirectory(const QString &root, const QString &relativeDirectory, Direct
 
         if (entry.isDir()) {
             contents.directories.insert(relativePath);
-            if (!scanDirectory(root, relativePath, contents, error)) {
+            if (!scanDirectory(
+                    root,
+                    relativePath,
+                    contents,
+                    cancellationRequested,
+                    cancelled,
+                    error)) {
                 return false;
             }
         } else if (entry.isFile()) {
@@ -54,8 +86,19 @@ bool scanDirectory(const QString &root, const QString &relativeDirectory, Direct
     return true;
 }
 
-bool makeSignature(const QString &path, bool calculateHash, DirectoryComparison::FileSignature &signature, QString &error)
+bool makeSignature(
+    const QString &path,
+    bool calculateHash,
+    DirectoryComparison::FileSignature &signature,
+    const std::atomic_bool *cancellationRequested,
+    bool &cancelled,
+    QString &error)
 {
+    if (cancellationWasRequested(cancellationRequested)) {
+        cancelled = true;
+        return false;
+    }
+
     const QFileInfo before(path);
     if (!before.exists() || !before.isFile() || before.isSymLink() || !before.isReadable()) {
         error = QStringLiteral("File is unavailable or unreadable: %1").arg(path);
@@ -78,6 +121,10 @@ bool makeSignature(const QString &path, bool calculateHash, DirectoryComparison:
 
     QCryptographicHash hash(QCryptographicHash::Sha256);
     while (!file.atEnd()) {
+        if (cancellationWasRequested(cancellationRequested)) {
+            cancelled = true;
+            return false;
+        }
         const QByteArray chunk = file.read(1024 * 1024);
         if (chunk.isEmpty() && file.error() != QFileDevice::NoError) {
             error = QStringLiteral("Error reading file: %1 (%2)").arg(path, file.errorString());
@@ -115,17 +162,20 @@ bool hasSymbolicLinkConflict(const QString &relativePath, const QSet<QString> &l
 
 bool hasPathTypeConflict(
     const QString &relativePath,
-    const DirectoryContents &destination)
+    const DirectoryContents &destination,
+    const QStringList &destinationFilePaths)
 {
     if (destination.directories.contains(relativePath)) {
         return true;
     }
 
     const QString prefix = relativePath + QLatin1Char('/');
-    for (auto it = destination.files.cbegin(); it != destination.files.cend(); ++it) {
-        if (it.key().startsWith(prefix)) {
-            return true;
-        }
+    const auto descendant = std::lower_bound(
+        destinationFilePaths.cbegin(),
+        destinationFilePaths.cend(),
+        prefix);
+    if (descendant != destinationFilePaths.cend() && descendant->startsWith(prefix)) {
+        return true;
     }
 
     QString parent = relativePath;
@@ -165,17 +215,45 @@ bool Item::operator==(const Item &other) const
 
 bool Result::succeeded() const
 {
-    return error.isEmpty();
+    return error.isEmpty() && !cancelled;
 }
 
-Result compare(const QString &sourceRoot, const QString &destinationRoot)
+Result compare(
+    const QString &sourceRoot,
+    const QString &destinationRoot,
+    const std::atomic_bool *cancellationRequested)
 {
     Result result;
     DirectoryContents source;
     DirectoryContents destination;
 
-    if (!scanDirectory(sourceRoot, {}, source, result.error)
-        || !scanDirectory(destinationRoot, {}, destination, result.error)) {
+    if (!scanDirectory(
+            sourceRoot,
+            {},
+            source,
+            cancellationRequested,
+            result.cancelled,
+            result.error)
+        || !scanDirectory(
+            destinationRoot,
+            {},
+            destination,
+            cancellationRequested,
+            result.cancelled,
+            result.error)) {
+        return result;
+    }
+
+    if (cancellationWasRequested(cancellationRequested)) {
+        result.cancelled = true;
+        return result;
+    }
+
+    QStringList destinationFilePaths = destination.files.keys();
+    destinationFilePaths.sort(Qt::CaseSensitive);
+
+    if (cancellationWasRequested(cancellationRequested)) {
+        result.cancelled = true;
         return result;
     }
 
@@ -183,6 +261,11 @@ Result compare(const QString &sourceRoot, const QString &destinationRoot)
     paths.sort(Qt::CaseSensitive);
 
     for (const QString &relativePath : paths) {
+        if (cancellationWasRequested(cancellationRequested)) {
+            result.cancelled = true;
+            return result;
+        }
+
         Item item;
         item.relativePath = relativePath;
         item.sourcePath = source.files.value(relativePath);
@@ -198,7 +281,7 @@ Result compare(const QString &sourceRoot, const QString &destinationRoot)
         const auto destinationFile = destination.files.constFind(relativePath);
         item.hasDestination = destinationFile != destination.files.cend();
 
-        if (hasPathTypeConflict(relativePath, destination)) {
+        if (hasPathTypeConflict(relativePath, destination, destinationFilePaths)) {
             item.action = Action::ManualReview;
             item.details = QStringLiteral("A destination file or directory conflicts with this path.");
             result.items.append(item);
@@ -208,7 +291,13 @@ Result compare(const QString &sourceRoot, const QString &destinationRoot)
         if (!item.hasDestination) {
             item.action = Action::MoveToDestination;
             item.details = QStringLiteral("No file exists at this relative path in the destination.");
-            if (!makeSignature(item.sourcePath, false, item.sourceSignature, result.error)) {
+            if (!makeSignature(
+                    item.sourcePath,
+                    false,
+                    item.sourceSignature,
+                    cancellationRequested,
+                    result.cancelled,
+                    result.error)) {
                 return result;
             }
             result.items.append(item);
@@ -216,8 +305,20 @@ Result compare(const QString &sourceRoot, const QString &destinationRoot)
         }
 
         item.destinationPath = destinationFile.value();
-        if (!makeSignature(item.sourcePath, true, item.sourceSignature, result.error)
-            || !makeSignature(item.destinationPath, true, item.destinationSignature, result.error)) {
+        if (!makeSignature(
+                item.sourcePath,
+                true,
+                item.sourceSignature,
+                cancellationRequested,
+                result.cancelled,
+                result.error)
+            || !makeSignature(
+                item.destinationPath,
+                true,
+                item.destinationSignature,
+                cancellationRequested,
+                result.cancelled,
+                result.error)) {
             return result;
         }
 
