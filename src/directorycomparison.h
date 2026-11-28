@@ -7,6 +7,8 @@
 #include <QString>
 #include <QVector>
 
+#include <atomic>
+
 namespace DirectoryComparison
 {
 
@@ -43,11 +45,15 @@ struct Item {
 struct Result {
     QVector<Item> items;
     QString error;
+    bool cancelled = false;
 
     bool succeeded() const;
 };
 
-Result compare(const QString &sourceRoot, const QString &destinationRoot);
+Result compare(
+    const QString &sourceRoot,
+    const QString &destinationRoot,
+    const std::atomic_bool *cancellationRequested = nullptr);
 QString actionText(Action action);
 bool isAutomatic(Action action);
 

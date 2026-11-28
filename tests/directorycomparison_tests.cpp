@@ -7,6 +7,7 @@
 #include <QHash>
 #include <QTemporaryDir>
 
+#include <atomic>
 #include <iostream>
 
 namespace
@@ -85,6 +86,12 @@ int main()
         || !writeFile(destinationFile(QStringLiteral("destination-newer.txt")), "destination", 5000)
         || !writeFile(sourceFile(QStringLiteral("equal-time.txt")), "source", 3000)
         || !writeFile(destinationFile(QStringLiteral("equal-time.txt")), "destination", 3000)
+        || !writeFile(sourceFile(QStringLiteral("folder-as-file")), "source", 3000)
+        || !QDir(destinationRoot).mkpath(QStringLiteral("folder-as-file"))
+        || !writeFile(destinationFile(QStringLiteral("folder-as-file/child.txt")), "destination", 3000)
+        || !writeFile(sourceFile(QStringLiteral("a")), "source", 3000)
+        || !QDir(destinationRoot).mkpath(QStringLiteral("ab"))
+        || !writeFile(destinationFile(QStringLiteral("ab/child.txt")), "destination", 3000)
         || !writeFile(QDir(outsideRoot).filePath(QStringLiteral("target.txt")), "external", 2000)) {
         std::cerr << "Could not create test files.\n";
         return 1;
@@ -121,8 +128,18 @@ int main()
         || !expectAction(items, QStringLiteral("source-newer.txt"), DirectoryComparison::Action::ReplaceDestination)
         || !expectAction(items, QStringLiteral("destination-newer.txt"), DirectoryComparison::Action::ManualReview)
         || !expectAction(items, QStringLiteral("equal-time.txt"), DirectoryComparison::Action::ManualReview)
+        || !expectAction(items, QStringLiteral("folder-as-file"), DirectoryComparison::Action::ManualReview)
+        || !expectAction(items, QStringLiteral("a"), DirectoryComparison::Action::MoveToDestination)
         || !expectAction(items, QStringLiteral("linked/target.txt"), DirectoryComparison::Action::BlockedBySymbolicLink)
         || items.contains(QStringLiteral("source-link"))) {
+        return 1;
+    }
+
+    std::atomic_bool cancellationRequested{true};
+    const DirectoryComparison::Result cancelledResult =
+        DirectoryComparison::compare(sourceRoot, destinationRoot, &cancellationRequested);
+    if (!cancelledResult.cancelled || cancelledResult.succeeded() || !cancelledResult.items.isEmpty()) {
+        std::cerr << "A canceled comparison should stop without returning a partial preview.\n";
         return 1;
     }
 
