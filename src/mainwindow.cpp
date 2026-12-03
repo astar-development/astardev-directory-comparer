@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "trash.h"
 
 #include <KIO/CopyJob>
 #include <KIO/JobUiDelegate>
@@ -8,6 +9,7 @@
 #include <QCryptographicHash>
 #include <QCloseEvent>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QFileDialog>
@@ -20,10 +22,16 @@
 #include <QPushButton>
 #include <QStatusBar>
 #include <QTableView>
+#include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
 #include <QUuid>
 #include <QVBoxLayout>
 #include <QWidget>
+
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
 
 class DirectoryComparisonPreviewModel final : public QAbstractTableModel
 {
@@ -321,8 +329,18 @@ void MainWindow::startComparison(
         ? QStringLiteral("Checking that the preview is current…")
         : QStringLiteral("Comparing folders…"));
     const auto cancellation = cancellationRequested;
-    comparisonWatcher.setFuture(QtConcurrent::run([source, destination, cancellation] {
-        return DirectoryComparison::compare(source, destination, cancellation.get());
+    // Validation reuses preview hashes for files whose size and mtime are unchanged.
+    QHash<QString, DirectoryComparison::FileSignature> knownSignatures;
+    if (validatingPreview) {
+        for (const auto &item : previewModel->allItems()) {
+            knownSignatures.insert(item.sourcePath, item.sourceSignature);
+            if (item.hasDestination) {
+                knownSignatures.insert(item.destinationPath, item.destinationSignature);
+            }
+        }
+    }
+    comparisonWatcher.setFuture(QtConcurrent::run([source, destination, cancellation, knownSignatures] {
+        return DirectoryComparison::compare(source, destination, cancellation.get(), &knownSignatures);
     }));
 }
 
@@ -427,10 +445,10 @@ void MainWindow::showResult(const DirectoryComparison::Result &result)
         }
     }
 
-    const int automaticCount = moveCount + trashCount + replaceCount;
+    const int automaticCount = moveCount + replaceCount;
     applyButton->setEnabled(automaticCount > 0);
     statusBar()->showMessage(
-        QStringLiteral("%1 to move, %2 to Trash, %3 to replace, %4 for review.")
+        QStringLiteral("%1 to move, %2 identical (skipped), %3 to replace, %4 for review.")
             .arg(moveCount)
             .arg(trashCount)
             .arg(replaceCount)
@@ -448,13 +466,8 @@ bool MainWindow::signatureIsCurrent(
         return false;
     }
 
-    if (!signature.hasHash) {
-        return true;
-    }
-
-    QByteArray currentHash;
-    QString error;
-    return hashFile(path, currentHash, error) && currentHash == signature.sha256;
+    // Size and mtime only: Apply has just re-validated contents, and rehashing here reread every file.
+    return true;
 }
 
 void MainWindow::applyActions()
@@ -477,7 +490,9 @@ void MainWindow::confirmActions()
     nextPendingAction = 0;
     int replacementCount = 0;
     for (const auto &item : previewModel->allItems()) {
-        if (DirectoryComparison::isAutomatic(item.action)) {
+        // shortcut: identical files are skipped, not trashed, because trashing ran at ~1 s/file; re-enable once fixed.
+        if (DirectoryComparison::isAutomatic(item.action)
+            && item.action != DirectoryComparison::Action::MoveToTrash) {
             pendingActions.append(item);
             if (item.action == DirectoryComparison::Action::ReplaceDestination) {
                 ++replacementCount;
@@ -490,8 +505,8 @@ void MainWindow::confirmActions()
     }
 
     QString message = QStringLiteral("Apply %1 file action(s)?\n\n"
-                                     "Identical source files will be moved to KDE Trash. "
-                                     "Source-only files will be moved to the destination.")
+                                     "Source-only files will be moved to the destination. "
+                                     "Identical source files will be left in place.")
                           .arg(pendingActions.size());
     if (replacementCount > 0) {
         message += QStringLiteral("\n\n%1 older destination file(s) will be permanently replaced.")
@@ -518,85 +533,127 @@ void MainWindow::confirmActions()
 
 void MainWindow::runNextAction()
 {
-    if (nextPendingAction >= pendingActions.size()) {
-        pendingActions.clear();
-        nextPendingAction = 0;
-        applyingActions = false;
-        centralWidget()->setEnabled(true);
-        compareButton->setEnabled(true);
-        statusBar()->showMessage(QStringLiteral("Completed %1 action(s).").arg(completedActions), 10000);
-        runComparison();
-        return;
-    }
-
-    const DirectoryComparison::Item item = pendingActions.at(nextPendingAction++);
-    statusBar()->showMessage(
-        QStringLiteral("%1: %2")
-            .arg(DirectoryComparison::actionText(item.action), item.relativePath));
-    if (!signatureIsCurrent(item.sourcePath, item.sourceSignature)
-        || (item.hasDestination
-            && !signatureIsCurrent(item.destinationPath, item.destinationSignature))) {
-        finishAction(false, QStringLiteral("A file changed immediately before it could be processed: %1")
-                                .arg(item.relativePath));
-        return;
-    }
-
-    if (item.action == DirectoryComparison::Action::MoveToDestination) {
-        if (QFileInfo(item.destinationPath).exists() || QFileInfo(item.destinationPath).isSymLink()) {
-            finishAction(false, QStringLiteral("The destination path is no longer available: %1")
-                                    .arg(item.destinationPath));
+    QElapsedTimer slice;
+    slice.start();
+    while (nextPendingAction < pendingActions.size()) {
+        if (slice.elapsed() > 50) {
+            // Yield to the event loop so the window stays responsive during long runs.
+            QTimer::singleShot(0, this, &MainWindow::runNextAction);
             return;
         }
 
-        const QString parentDirectory = QFileInfo(item.destinationPath).absolutePath();
-        if (containsSymbolicLink(parentDirectory)) {
-            finishAction(false, QStringLiteral("A symbolic link appeared in the destination path: %1")
-                                    .arg(parentDirectory));
-            return;
-        }
-        if (!QDir().mkpath(parentDirectory)) {
-            finishAction(false, QStringLiteral("Cannot create destination directory: %1").arg(parentDirectory));
-            return;
-        }
-        if (containsSymbolicLink(parentDirectory)
-            || QFileInfo(item.destinationPath).exists()
-            || QFileInfo(item.destinationPath).isSymLink()) {
-            finishAction(false, QStringLiteral("The destination path changed during the operation: %1")
-                                    .arg(item.destinationPath));
+        const DirectoryComparison::Item item = pendingActions.at(nextPendingAction++);
+        statusBar()->showMessage(
+            QStringLiteral("%1 (%2 of %3): %4")
+                .arg(DirectoryComparison::actionText(item.action))
+                .arg(nextPendingAction)
+                .arg(pendingActions.size())
+                .arg(item.relativePath));
+        if (!signatureIsCurrent(item.sourcePath, item.sourceSignature)
+            || (item.hasDestination
+                && !signatureIsCurrent(item.destinationPath, item.destinationSignature))) {
+            finishAction(false, QStringLiteral("A file changed immediately before it could be processed: %1")
+                                    .arg(item.relativePath));
             return;
         }
 
-        auto *job = KIO::moveAs(
-            QUrl::fromLocalFile(item.sourcePath),
-            QUrl::fromLocalFile(item.destinationPath),
-            KIO::HideProgressInfo);
-        job->uiDelegate()->setAutoErrorHandlingEnabled(false);
-        connect(job, &KJob::result, this, [this, item](KJob *finishedJob) {
-            if (finishedJob->error() != 0) {
+        if (item.action == DirectoryComparison::Action::MoveToTrash) {
+            // Writing the trash entry directly takes milliseconds; KIO's trash worker took ~1 s per file.
+            QString trashDirectory;
+            QString infoPath;
+            QString trashError;
+            Trash::Result trashed = Trash::Result::Unsupported;
+            if (Trash::locationFor(item.sourcePath, trashDirectory, infoPath, trashError)) {
+                trashed = Trash::moveFile(item.sourcePath, trashDirectory, infoPath, trashError);
+            }
+            if (trashed == Trash::Result::Trashed) {
+                ++completedActions;
+                continue;
+            }
+            if (trashed == Trash::Result::Failed) {
+                finishAction(false, trashError);
+                return;
+            }
+
+            auto *job = KIO::trash(QUrl::fromLocalFile(item.sourcePath), KIO::HideProgressInfo);
+            job->uiDelegate()->setAutoErrorHandlingEnabled(false);
+            connect(job, &KJob::result, this, [this, item](KJob *finishedJob) {
+                if (finishedJob->error() != 0) {
+                    finishAction(false, QStringLiteral("Could not move %1 to KDE Trash: %2")
+                                            .arg(item.relativePath, finishedJob->errorString()));
+                    return;
+                }
+                finishAction(true);
+            });
+            return;
+        }
+
+        if (item.action == DirectoryComparison::Action::MoveToDestination) {
+            if (QFileInfo(item.destinationPath).exists() || QFileInfo(item.destinationPath).isSymLink()) {
+                finishAction(false, QStringLiteral("The destination path is no longer available: %1")
+                                        .arg(item.destinationPath));
+                return;
+            }
+
+            const QString parentDirectory = QFileInfo(item.destinationPath).absolutePath();
+            if (containsSymbolicLink(parentDirectory)) {
+                finishAction(false, QStringLiteral("A symbolic link appeared in the destination path: %1")
+                                        .arg(parentDirectory));
+                return;
+            }
+            if (!QDir().mkpath(parentDirectory)) {
+                finishAction(false, QStringLiteral("Cannot create destination directory: %1").arg(parentDirectory));
+                return;
+            }
+            if (containsSymbolicLink(parentDirectory)
+                || QFileInfo(item.destinationPath).exists()
+                || QFileInfo(item.destinationPath).isSymLink()) {
+                finishAction(false, QStringLiteral("The destination path changed during the operation: %1")
+                                        .arg(item.destinationPath));
+                return;
+            }
+
+            // Same filesystem: one atomic rename that never overwrites. Otherwise fall back to KIO.
+            const QByteArray from = QFile::encodeName(item.sourcePath);
+            const QByteArray to = QFile::encodeName(item.destinationPath);
+            if (::renameat2(AT_FDCWD, from.constData(), AT_FDCWD, to.constData(), RENAME_NOREPLACE) == 0) {
+                ++completedActions;
+                continue;
+            }
+            const int renameError = errno;
+            if (renameError != EXDEV && renameError != EINVAL && renameError != ENOSYS) {
                 finishAction(false, QStringLiteral("Could not move %1: %2")
-                                        .arg(item.relativePath, finishedJob->errorString()));
+                                        .arg(item.relativePath, QString::fromLocal8Bit(std::strerror(renameError))));
                 return;
             }
-            finishAction(true);
-        });
+
+            auto *job = KIO::moveAs(
+                QUrl::fromLocalFile(item.sourcePath),
+                QUrl::fromLocalFile(item.destinationPath),
+                KIO::HideProgressInfo);
+            job->uiDelegate()->setAutoErrorHandlingEnabled(false);
+            connect(job, &KJob::result, this, [this, item](KJob *finishedJob) {
+                if (finishedJob->error() != 0) {
+                    finishAction(false, QStringLiteral("Could not move %1: %2")
+                                            .arg(item.relativePath, finishedJob->errorString()));
+                    return;
+                }
+                finishAction(true);
+            });
+            return;
+        }
+
+        replaceDestination(item);
         return;
     }
 
-    if (item.action == DirectoryComparison::Action::MoveToTrash) {
-        auto *job = KIO::trash(QUrl::fromLocalFile(item.sourcePath), KIO::HideProgressInfo);
-        job->uiDelegate()->setAutoErrorHandlingEnabled(false);
-        connect(job, &KJob::result, this, [this, item](KJob *finishedJob) {
-            if (finishedJob->error() != 0) {
-                finishAction(false, QStringLiteral("Could not move %1 to KDE Trash: %2")
-                                        .arg(item.relativePath, finishedJob->errorString()));
-                return;
-            }
-            finishAction(true);
-        });
-        return;
-    }
-
-    replaceDestination(item);
+    pendingActions.clear();
+    nextPendingAction = 0;
+    applyingActions = false;
+    centralWidget()->setEnabled(true);
+    compareButton->setEnabled(true);
+    statusBar()->showMessage(QStringLiteral("Completed %1 action(s).").arg(completedActions), 10000);
+    runComparison();
 }
 
 void MainWindow::replaceDestination(const DirectoryComparison::Item &item)

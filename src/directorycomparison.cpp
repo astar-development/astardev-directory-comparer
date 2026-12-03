@@ -92,7 +92,8 @@ bool makeSignature(
     DirectoryComparison::FileSignature &signature,
     const std::atomic_bool *cancellationRequested,
     bool &cancelled,
-    QString &error)
+    QString &error,
+    const QHash<QString, DirectoryComparison::FileSignature> *knownSignatures = nullptr)
 {
     if (cancellationWasRequested(cancellationRequested)) {
         cancelled = true;
@@ -111,6 +112,16 @@ bool makeSignature(
 
     if (!calculateHash) {
         return true;
+    }
+
+    if (knownSignatures) {
+        // Same size and mtime as an earlier scan: reuse its hash instead of rereading the file.
+        const auto known = knownSignatures->constFind(path);
+        if (known != knownSignatures->cend() && known->hasHash
+            && known->size == signature.size && known->modified == signature.modified) {
+            signature.sha256 = known->sha256;
+            return true;
+        }
     }
 
     QFile file(path);
@@ -221,7 +232,8 @@ bool Result::succeeded() const
 Result compare(
     const QString &sourceRoot,
     const QString &destinationRoot,
-    const std::atomic_bool *cancellationRequested)
+    const std::atomic_bool *cancellationRequested,
+    const QHash<QString, FileSignature> *knownSignatures)
 {
     Result result;
     DirectoryContents source;
@@ -305,29 +317,39 @@ Result compare(
         }
 
         item.destinationPath = destinationFile.value();
-        if (!makeSignature(
-                item.sourcePath,
-                true,
-                item.sourceSignature,
+        const auto sign = [&](const QString &path, bool calculateHash, FileSignature &signature) {
+            return makeSignature(
+                path,
+                calculateHash,
+                signature,
                 cancellationRequested,
                 result.cancelled,
-                result.error)
-            || !makeSignature(
-                item.destinationPath,
-                true,
-                item.destinationSignature,
-                cancellationRequested,
-                result.cancelled,
-                result.error)) {
+                result.error,
+                knownSignatures);
+        };
+        if (!sign(item.sourcePath, false, item.sourceSignature)
+            || !sign(item.destinationPath, false, item.destinationSignature)) {
             return result;
         }
 
-        if (item.sourceSignature.sha256 == item.destinationSignature.sha256) {
+        // Files of different sizes cannot be identical, so only same-size pairs need hashing.
+        const bool sameSize = item.sourceSignature.size == item.destinationSignature.size;
+        if (sameSize
+            && (!sign(item.sourcePath, true, item.sourceSignature)
+                || !sign(item.destinationPath, true, item.destinationSignature))) {
+            return result;
+        }
+
+        if (sameSize && item.sourceSignature.sha256 == item.destinationSignature.sha256) {
             item.action = Action::MoveToTrash;
             item.details = QStringLiteral("Contents are identical; the source copy will be moved to KDE Trash.");
         } else if (item.sourceSignature.modified > item.destinationSignature.modified) {
             item.action = Action::ReplaceDestination;
             item.details = QStringLiteral("Source is newer; the destination file will be permanently replaced.");
+            // Replacement verifies the staged file against the source hash.
+            if (!sameSize && !sign(item.sourcePath, true, item.sourceSignature)) {
+                return result;
+            }
         } else if (item.sourceSignature.modified < item.destinationSignature.modified) {
             item.action = Action::ManualReview;
             item.details = QStringLiteral("Destination is newer; both files will be left in place.");

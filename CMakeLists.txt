@@ -16,6 +16,8 @@ qt_add_executable(directory-comparer
     src/mainwindow.h
     src/directorycomparison.cpp
     src/directorycomparison.h
+    src/trash.cpp
+    src/trash.h
 )
 
 target_link_libraries(directory-comparer
@@ -31,6 +33,8 @@ add_executable(directory-comparer-tests
     tests/directorycomparison_tests.cpp
     src/directorycomparison.cpp
     src/directorycomparison.h
+    src/trash.cpp
+    src/trash.h
 )
 target_include_directories(directory-comparer-tests PRIVATE src)
 target_link_libraries(directory-comparer-tests PRIVATE Qt6::Core)

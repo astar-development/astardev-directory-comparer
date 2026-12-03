@@ -53,7 +53,8 @@ struct Result {
 Result compare(
     const QString &sourceRoot,
     const QString &destinationRoot,
-    const std::atomic_bool *cancellationRequested = nullptr);
+    const std::atomic_bool *cancellationRequested = nullptr,
+    const QHash<QString, FileSignature> *knownSignatures = nullptr);
 QString actionText(Action action);
 bool isAutomatic(Action action);
 

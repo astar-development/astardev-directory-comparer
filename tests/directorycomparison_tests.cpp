@@ -1,4 +1,5 @@
 #include "directorycomparison.h"
+#include "trash.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -132,6 +133,57 @@ int main()
         || !expectAction(items, QStringLiteral("a"), DirectoryComparison::Action::MoveToDestination)
         || !expectAction(items, QStringLiteral("linked/target.txt"), DirectoryComparison::Action::BlockedBySymbolicLink)
         || items.contains(QStringLiteral("source-link"))) {
+        return 1;
+    }
+
+    if (items.value(QStringLiteral("destination-newer.txt")).sourceSignature.hasHash
+        || !items.value(QStringLiteral("source-newer.txt")).sourceSignature.hasHash) {
+        std::cerr << "Different-size pairs should skip hashing, except a replacement source.\n";
+        return 1;
+    }
+
+    // A known hash for an unchanged file is reused instead of rereading the file.
+    const DirectoryComparison::Item same = items.value(QStringLiteral("same.txt"));
+    QHash<QString, DirectoryComparison::FileSignature> knownSignatures;
+    DirectoryComparison::FileSignature fakeSource = same.sourceSignature;
+    fakeSource.sha256 = QByteArray("not-a-real-hash");
+    knownSignatures.insert(same.sourcePath, fakeSource);
+    const DirectoryComparison::Result cachedResult =
+        DirectoryComparison::compare(sourceRoot, destinationRoot, nullptr, &knownSignatures);
+    bool reused = false;
+    for (const auto &item : cachedResult.items) {
+        if (item.relativePath == QStringLiteral("same.txt")) {
+            reused = item.sourceSignature.sha256 == fakeSource.sha256
+                && item.action == DirectoryComparison::Action::ReplaceDestination;
+        }
+    }
+    if (!cachedResult.succeeded() || !reused) {
+        std::cerr << "Known signatures with unchanged size and mtime should be reused.\n";
+        return 1;
+    }
+
+    // Two same-named files go to "name" and "name (1)" with spec-format info files.
+    const QString trashRoot = QDir(temporaryDirectory.path()).filePath(QStringLiteral("trash"));
+    const QString firstFile = QDir(outsideRoot).filePath(QStringLiteral("dup file.txt"));
+    const QString secondDirectory = QDir(outsideRoot).filePath(QStringLiteral("sub"));
+    const QString secondFile = QDir(secondDirectory).filePath(QStringLiteral("dup file.txt"));
+    QString trashError;
+    if (!QDir().mkpath(trashRoot + QStringLiteral("/files")) || !QDir().mkpath(trashRoot + QStringLiteral("/info"))
+        || !QDir().mkpath(secondDirectory)
+        || !writeFile(firstFile, "one", 1000) || !writeFile(secondFile, "two", 1000)
+        || Trash::moveFile(firstFile, trashRoot, QStringLiteral("outside/dup file.txt"), trashError) != Trash::Result::Trashed
+        || Trash::moveFile(secondFile, trashRoot, QStringLiteral("outside/sub/dup file.txt"), trashError) != Trash::Result::Trashed) {
+        std::cerr << "Trash move failed: " << trashError.toStdString() << '\n';
+        return 1;
+    }
+    QFile secondInfo(trashRoot + QStringLiteral("/info/dup file.txt (1).trashinfo"));
+    QFile secondTrashed(trashRoot + QStringLiteral("/files/dup file.txt (1)"));
+    if (QFileInfo::exists(firstFile) || QFileInfo::exists(secondFile)
+        || !QFileInfo::exists(trashRoot + QStringLiteral("/files/dup file.txt"))
+        || !secondTrashed.open(QIODevice::ReadOnly) || secondTrashed.readAll() != "two"
+        || !secondInfo.open(QIODevice::ReadOnly)
+        || !secondInfo.readAll().startsWith("[Trash Info]\nPath=outside/sub/dup%20file.txt\nDeletionDate=")) {
+        std::cerr << "Trash entries do not follow the FreeDesktop layout.\n";
         return 1;
     }
 
